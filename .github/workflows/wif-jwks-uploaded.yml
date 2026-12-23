@@ -1,0 +1,87 @@
+# Verify federated jwt-bearer with TI that uses uploaded/inline jwks (not discovery, not jwksUri)
+# TI: https://wif-up-qc-09011f2b.example.com
+# App: 06ea87b2-bd24-4227-9b35-49acaae8872a
+
+name: wif-jwks-uploaded
+
+on:
+  workflow_dispatch:
+
+jobs:
+  happy-path:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint assertion + exchange (uploaded jwks TI)
+        env:
+          CIDAAS_TENANT: https://automation-test.dev.cidaas.eu
+          CLIENT_ID: 06ea87b2-bd24-4227-9b35-49acaae8872a
+          ISSUER: https://wif-up-qc-09011f2b.example.com
+          SUB: subject-up-09011f2b
+          KID: up-09011f2b
+          PRIVATE_KEY_PEM: ${{ secrets.WIF_UP_PRIVATE_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, time, uuid, json, base64, urllib.parse, urllib.request
+          try:
+              import jwt
+          except ImportError:
+              import subprocess, sys
+              subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--user', 'PyJWT', 'cryptography', '-q'])
+              import jwt
+
+          tenant = os.environ['CIDAAS_TENANT']
+          client_id = os.environ['CLIENT_ID']
+          issuer = os.environ['ISSUER']
+          sub = os.environ['SUB']
+          kid = os.environ['KID']
+          pem = os.environ['PRIVATE_KEY_PEM']
+          now = int(time.time())
+          claims = {
+              'iss': issuer,
+              'sub': sub,
+              'aud': tenant,
+              'iat': now,
+              'exp': now + 300,
+              'jti': uuid.uuid4().hex,
+              'repository': 'widas-idp-test/wif-kube-nightly-qa',
+              'workflow': 'wif-jwks-uploaded',
+          }
+          assertion = jwt.encode(claims, pem, algorithm='RS256', headers={'kid': kid})
+          print('=== assertion claims ===')
+          print(json.dumps(claims, indent=2))
+          data = urllib.parse.urlencode({
+              'grant_type': 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+              'client_id': client_id,
+              'assertion': assertion,
+              'scope': 'openid',
+          }).encode()
+          req = urllib.request.Request(tenant + '/token-srv/token', data=data, headers={'Content-Type': 'application/x-www-form-urlencoded'})
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  body = json.loads(resp.read().decode()); code = resp.status
+          except Exception as e:
+              body = json.loads(e.read().decode()) if hasattr(e, 'read') else {'error': str(e)}
+              code = getattr(e, 'code', 0)
+          print('HTTP', code)
+          print(json.dumps({k: body.get(k) for k in ['token_type','expires_in','scope','error','error_description']}, indent=2))
+          at = body.get('access_token')
+          if not at:
+              print('RESULT: FAIL (no access_token)')
+              raise SystemExit(1)
+          payload = at.split('.')[1].replace('-', '+').replace('_', '/')
+          payload += '=' * (-len(payload) % 4)
+          atc = json.loads(base64.b64decode(payload))
+          print('=== access_token claims ===')
+          for k in ['sub','client_id','external_iss','external_sub','repository','workflow']:
+              if k in atc:
+                  print(f'  {k}={atc[k]!r}')
+          ok = (
+              atc.get('sub') == 'ANONYMOUS'
+              and atc.get('client_id') == client_id
+              and atc.get('external_iss') == issuer
+              and atc.get('external_sub') == sub
+          )
+          print('RESULT:', 'PASS' if ok else 'FAIL')
+          raise SystemExit(0 if ok else 1)
+          PY
