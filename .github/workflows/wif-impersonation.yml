@@ -1,0 +1,217 @@
+# Verify impersonation token-exchange on automation (uploaded JWKS TI)
+# TI: https://wif-imp-qc-ed6b1d72.example.com (kind=impersonation)
+# Exchange client: 3b9423bb-76a0-4239-ac84-5dd76ad21594
+# Target user sub: 0c7dbab9-1ad8-467f-8432-dbd1be058203
+# Expect access_token.sub = user + act.client_id = exchange client
+
+name: wif-impersonation
+
+on:
+  workflow_dispatch:
+
+jobs:
+  happy-path-uploaded-jwks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Token-exchange with impersonation subject_token (uploaded jwks)
+        env:
+          CIDAAS_TENANT: https://automation-test.dev.cidaas.eu
+          CLIENT_ID: 3b9423bb-76a0-4239-ac84-5dd76ad21594
+          CLIENT_SECRET: ${{ secrets.WIF_IMP_CLIENT_SECRET }}
+          ISSUER: https://wif-imp-qc-ed6b1d72.example.com
+          USER_SUB: 0c7dbab9-1ad8-467f-8432-dbd1be058203
+          KID: imp-ed6b1d72
+          PRIVATE_KEY_PEM: ${{ secrets.WIF_IMP_PRIVATE_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, time, uuid, json, base64, urllib.parse, urllib.request
+          try:
+              import jwt
+          except ImportError:
+              import subprocess, sys
+              subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--user', 'PyJWT', 'cryptography', '-q'])
+              import jwt
+
+          tenant = os.environ['CIDAAS_TENANT']
+          client_id = os.environ['CLIENT_ID']
+          client_secret = os.environ['CLIENT_SECRET']
+          issuer = os.environ['ISSUER']
+          user_sub = os.environ['USER_SUB']
+          kid = os.environ['KID']
+          pem = os.environ['PRIVATE_KEY_PEM']
+          now = int(time.time())
+          claims = {
+              'iss': issuer,
+              'sub': user_sub,
+              'aud': tenant,
+              'iat': now,
+              'exp': now + 300,
+              'jti': uuid.uuid4().hex,
+          }
+          subject_token = jwt.encode(claims, pem, algorithm='RS256', headers={'kid': kid})
+          print('=== subject_token claims ===')
+          print(json.dumps(claims, indent=2))
+          data = urllib.parse.urlencode({
+              'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+              'client_id': client_id,
+              'client_secret': client_secret,
+              'subject_token': subject_token,
+              'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+              'scope': 'openid profile',
+          }).encode()
+          req = urllib.request.Request(tenant + '/token-srv/token', data=data, headers={'Content-Type': 'application/x-www-form-urlencoded'})
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  body = json.loads(resp.read().decode()); code = resp.status
+          except Exception as e:
+              body = json.loads(e.read().decode()) if hasattr(e, 'read') else {'error': str(e)}
+              code = getattr(e, 'code', 0)
+          print('HTTP', code)
+          print(json.dumps({k: body.get(k) for k in ['token_type','expires_in','scope','error','error_description','issued_token_type']}, indent=2))
+          at = body.get('access_token')
+          if not at:
+              print('RESULT: FAIL (no access_token)')
+              raise SystemExit(1)
+          payload = at.split('.')[1].replace('-', '+').replace('_', '/')
+          payload += '=' * (-len(payload) % 4)
+          atc = json.loads(base64.b64decode(payload))
+          print('=== access_token claims ===')
+          for k in ['sub','act','client_id','iss','aud']:
+              if k in atc:
+                  print(f'  {k}={atc[k]!r}')
+          ok = (
+              atc.get('sub') == user_sub
+              and isinstance(atc.get('act'), dict)
+              and atc['act'].get('client_id') == client_id
+          )
+          print('RESULT:', 'PASS' if ok else 'FAIL')
+          raise SystemExit(0 if ok else 1)
+          PY
+
+  happy-path-jwks-uri:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Token-exchange with impersonation subject_token (jwksUri TI)
+        env:
+          CIDAAS_TENANT: https://automation-test.dev.cidaas.eu
+          CLIENT_ID: 3b9423bb-76a0-4239-ac84-5dd76ad21594
+          CLIENT_SECRET: ${{ secrets.WIF_IMP_CLIENT_SECRET }}
+          ISSUER: https://wif-imp-uri-ed6b1d72.example.com
+          USER_SUB: 0c7dbab9-1ad8-467f-8432-dbd1be058203
+          KID: impuri-ed6b1d72
+          PRIVATE_KEY_PEM: ${{ secrets.WIF_IMP_URI_PRIVATE_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, time, uuid, json, base64, urllib.parse, urllib.request
+          try:
+              import jwt
+          except ImportError:
+              import subprocess, sys
+              subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--user', 'PyJWT', 'cryptography', '-q'])
+              import jwt
+
+          tenant = os.environ['CIDAAS_TENANT']
+          client_id = os.environ['CLIENT_ID']
+          client_secret = os.environ['CLIENT_SECRET']
+          issuer = os.environ['ISSUER']
+          user_sub = os.environ['USER_SUB']
+          kid = os.environ['KID']
+          pem = os.environ['PRIVATE_KEY_PEM']
+          now = int(time.time())
+          claims = {
+              'iss': issuer,
+              'sub': user_sub,
+              'aud': tenant,
+              'iat': now,
+              'exp': now + 300,
+              'jti': uuid.uuid4().hex,
+          }
+          subject_token = jwt.encode(claims, pem, algorithm='RS256', headers={'kid': kid})
+          print('=== subject_token claims ===')
+          print(json.dumps(claims, indent=2))
+          data = urllib.parse.urlencode({
+              'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+              'client_id': client_id,
+              'client_secret': client_secret,
+              'subject_token': subject_token,
+              'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+              'scope': 'openid',
+          }).encode()
+          req = urllib.request.Request(tenant + '/token-srv/token', data=data, headers={'Content-Type': 'application/x-www-form-urlencoded'})
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  body = json.loads(resp.read().decode()); code = resp.status
+          except Exception as e:
+              body = json.loads(e.read().decode()) if hasattr(e, 'read') else {'error': str(e)}
+              code = getattr(e, 'code', 0)
+          print('HTTP', code)
+          print(json.dumps({k: body.get(k) for k in ['token_type','expires_in','scope','error','error_description']}, indent=2))
+          at = body.get('access_token')
+          if not at:
+              print('RESULT: FAIL (no access_token)')
+              raise SystemExit(1)
+          payload = at.split('.')[1].replace('-', '+').replace('_', '/')
+          payload += '=' * (-len(payload) % 4)
+          atc = json.loads(base64.b64decode(payload))
+          print('=== access_token claims ===')
+          for k in ['sub','act']:
+              if k in atc:
+                  print(f'  {k}={atc[k]!r}')
+          ok = atc.get('sub') == user_sub and isinstance(atc.get('act'), dict)
+          print('RESULT:', 'PASS' if ok else 'FAIL')
+          raise SystemExit(0 if ok else 1)
+          PY
+
+  negative-jwt-bearer:
+    runs-on: ubuntu-latest
+    steps:
+      - name: jwt-bearer must be rejected for impersonation (use token-exchange)
+        env:
+          CIDAAS_TENANT: https://automation-test.dev.cidaas.eu
+          CLIENT_ID: 3b9423bb-76a0-4239-ac84-5dd76ad21594
+          CLIENT_SECRET: ${{ secrets.WIF_IMP_CLIENT_SECRET }}
+          ISSUER: https://wif-imp-qc-ed6b1d72.example.com
+          USER_SUB: 0c7dbab9-1ad8-467f-8432-dbd1be058203
+          KID: imp-ed6b1d72
+          PRIVATE_KEY_PEM: ${{ secrets.WIF_IMP_PRIVATE_KEY_PEM }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, time, uuid, json, urllib.parse, urllib.request
+          try:
+              import jwt
+          except ImportError:
+              import subprocess, sys
+              subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--user', 'PyJWT', 'cryptography', '-q'])
+              import jwt
+          tenant = os.environ['CIDAAS_TENANT']
+          client_id = os.environ['CLIENT_ID']
+          client_secret = os.environ['CLIENT_SECRET']
+          issuer = os.environ['ISSUER']
+          user_sub = os.environ['USER_SUB']
+          kid = os.environ['KID']
+          pem = os.environ['PRIVATE_KEY_PEM']
+          now = int(time.time())
+          claims = {'iss': issuer, 'sub': user_sub, 'aud': tenant, 'iat': now, 'exp': now + 300, 'jti': uuid.uuid4().hex}
+          assertion = jwt.encode(claims, pem, algorithm='RS256', headers={'kid': kid})
+          data = urllib.parse.urlencode({
+              'grant_type': 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+              'client_id': client_id,
+              'client_secret': client_secret,
+              'assertion': assertion,
+              'scope': 'openid',
+          }).encode()
+          req = urllib.request.Request(tenant + '/token-srv/token', data=data, headers={'Content-Type': 'application/x-www-form-urlencoded'})
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  body = json.loads(resp.read().decode()); code = resp.status
+          except Exception as e:
+              body = json.loads(e.read().decode()) if hasattr(e, 'read') else {'error': str(e)}
+              code = getattr(e, 'code', 0)
+          print('HTTP', code, body.get('error'), body.get('error_description'))
+          ok = code >= 400
+          print('RESULT:', 'PASS' if ok else 'FAIL')
+          raise SystemExit(0 if ok else 1)
+          PY
