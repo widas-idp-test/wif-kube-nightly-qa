@@ -1,51 +1,71 @@
 # wif-kube-nightly-qa
 
-Manual QA for **federated jwt-bearer** on cidaas automation (and kube-nightly).
+Manual QA for **federated identity** on cidaas **automation** (`https://automation-test.dev.cidaas.eu`).
 
-## The three key-source modes (what differs)
+## Modes at a glance
 
-| Mode | Trusted Issuer keys come from | How YOU get the assertion JWT | Workflow to run |
-|------|-------------------------------|-------------------------------|-----------------|
-| **1. OIDC discovery** | GitHub’s `/.well-known/openid-configuration` → JWKS (TI has **no** jwks / jwksUri) | GitHub Actions OIDC (`id-token: write`) | **wif-automation** |
-| **2. jwksUri** | Explicit HTTPS JWKS URL on the TI | We mint a JWT with our private key (matching that JWKS) | **wif-jwks-uri** |
-| **3. Uploaded JWKS** | Inline `jwks.keys` stored on the TI | We mint a JWT with our private key (matching uploaded JWK) | **wif-jwks-uploaded** |
-
-Same token call for all three:
-
-`POST {tenant}/token-srv/token` with `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`
+| Mode | TI kind | Token grant | Keys | Workflow |
+|------|---------|-------------|------|----------|
+| **OIDC discovery** | `oidc` | `jwt-bearer` | GitHub OIDC discovery (no jwks / jwksUri) | **wif-automation** |
+| **jwksUri** | `oidc` | `jwt-bearer` | Explicit HTTPS JWKS URL | **wif-jwks-uri** |
+| **Uploaded JWKS** | `oidc` | `jwt-bearer` | Inline `jwks.keys` on TI | **wif-jwks-uploaded** |
+| **SPIFFE** | `spiffe` | `jwt-bearer` | Uploaded JWKS; `sub` is `spiffe://…` | **wif-spiffe** |
+| **Impersonation** | `impersonation` | **token-exchange** | Uploaded JWKS + jwksUri | **wif-impersonation** |
 
 ---
 
 ## How to verify (same UX for each)
 
 ### 1) OIDC discovery
-1. GitHub → **Actions** → **wif-automation** → **Run workflow** (branch `main`)
-2. Open **happy-path** → look for `HTTP 200` and `RESULT: PASS`
-3. Admin UI check: Trusted Issuer `https://token.actions.githubusercontent.com` is `kind=oidc` and has **neither** JWKS URL nor uploaded keys
+1. Actions → **wif-automation** → **Run workflow** (`main`)
+2. Expect `HTTP 200` + `RESULT: PASS`
+3. Admin UI: TI `https://token.actions.githubusercontent.com` is `kind=oidc`, no jwks / jwksUri
 
-App: `d8a6b8eb-ffee-40de-8f93-f71247ce6a9e` · Tenant: `https://automation-test.dev.cidaas.eu`
+App: `d8a6b8eb-ffee-40de-8f93-f71247ce6a9e`
 
-### 2) jwksUri
+### 2) jwksUri (OIDC)
 1. Actions → **wif-jwks-uri** → **Run workflow**
 2. Expect `HTTP 200` + `RESULT: PASS`
-3. Admin UI: TI `https://wif-uri-qc-09011f2b.example.com` shows **jwksUri** =
-   `https://raw.githubusercontent.com/widas-idp-test/wif-kube-nightly-qa/main/jwks/automation-uri-jwks.json`
-   (and **no** reliance on OIDC discovery for that fake issuer)
+3. Admin UI: TI `https://wif-uri-qc-09011f2b.example.com` has **jwksUri** → `jwks/automation-uri-jwks.json`
 
 App: `27d6d1bb-f4a3-419a-982c-2c9693b8593a`
 
-### 3) Uploaded JWKS
+### 3) Uploaded JWKS (OIDC)
 1. Actions → **wif-jwks-uploaded** → **Run workflow**
 2. Expect `HTTP 200` + `RESULT: PASS`
-3. Admin UI: TI `https://wif-up-qc-09011f2b.example.com` shows **uploaded/inline jwks** with kid `up-09011f2b` (no jwksUri needed)
+3. Admin UI: TI `https://wif-up-qc-09011f2b.example.com` has inline jwks kid `up-09011f2b`
 
 App: `06ea87b2-bd24-4227-9b35-49acaae8872a`
 
+### 4) SPIFFE
+1. Actions → **wif-spiffe** → **Run workflow**
+2. Jobs:
+   - **happy-path** → `HTTP 200` + `RESULT: PASS` (access token `sub=ANONYMOUS`, **no** `act`, `external_sub` = SPIFFE ID)
+   - **negative-wrong-prefix** → `RESULT: PASS` (HTTP 4xx)
+3. Admin UI: TI `spiffe://qc-spiffe-066cffc5.example` is `kind=spiffe`
+
+App: `31dafd15-cd77-4c54-b868-74322a98bb38` · SPIFFE ID: `spiffe://qc-spiffe-066cffc5.example/ns/payments/sa/checkout`
+
+### 5) Impersonation
+1. Actions → **wif-impersonation** → **Run workflow**
+2. Jobs:
+   - **happy-path-uploaded-jwks** → `HTTP 200` + `RESULT: PASS`  
+     access token `sub` = real user, **`act.client_id`** = exchange client
+   - **happy-path-jwks-uri** → same with TI that uses jwksUri
+   - **negative-jwt-bearer** → `RESULT: PASS` (jwt-bearer rejected; must use token-exchange)
+3. Admin UI: TI `https://wif-imp-qc-ed6b1d72.example.com` is `kind=impersonation` with grant to exchange client
+
+Exchange client: `3b9423bb-76a0-4239-ac84-5dd76ad21594` · User sub: `0c7dbab9-1ad8-467f-8432-dbd1be058203`
+
+**Difference vs OIDC/SPIFFE:** impersonation uses  
+`grant_type=urn:ietf:params:oauth:grant-type:token-exchange`  
+with `subject_token` (JWT) whose `sub` is the **target user**, and the issued token carries `act` for the acting client.
+
 ---
 
-## Why discovery felt different
-GitHub can mint the JWT for you (OIDC).  
-For **jwksUri** / **uploaded**, cidaas still verifies the JWT the same way, but **you** (or the workflow) must sign it with the private key that matches the TI’s public JWKS.
+## Last automation QC (agent)
+
+Verified **2026-12-23 12:11:46 IST**: impersonation + SPIFFE suite **9/9 PASS**.
 
 ## kube-nightly (unchanged)
 - Workflow: **wif-kube-nightly**
