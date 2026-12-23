@@ -1,0 +1,102 @@
+# WIF QA: GitHub Actions jwt-bearer → automation
+# App: wif-github-actions-qa-automation (d8a6b8eb-ffee-40de-8f93-f71247ce6a9e)
+# Binding: repository=widas-idp-test/wif-kube-nightly-qa + ref=refs/heads/main
+
+name: wif-automation
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  happy-path:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Exchange GitHub OIDC token for cidaas access token
+        env:
+          DEPLOY_CLIENT_ID: d8a6b8eb-ffee-40de-8f93-f71247ce6a9e
+          CIDAAS_TENANT: https://automation-test.dev.cidaas.eu
+        run: |
+          set -euo pipefail
+          echo "=== Request GitHub OIDC token (aud=tenant) ==="
+          ASSERTION=$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${CIDAAS_TENANT}" | jq -r .value)
+          test -n "$ASSERTION" && test "$ASSERTION" != null
+
+          echo "=== GitHub assertion claims ==="
+          echo "$ASSERTION" | cut -d. -f2 | tr '_-' '/+' | awk '{while(length%4){$0=$0"="} print}' | base64 -d | jq .
+
+          echo "=== Token exchange ==="
+          HTTP_CODE=$(curl -sS -o /tmp/cidaas_token.json -w "%{http_code}" -X POST \
+            "${CIDAAS_TENANT}/token-srv/token" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            -d "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer" \
+            -d "client_id=${DEPLOY_CLIENT_ID}" \
+            -d "assertion=${ASSERTION}" \
+            -d "scope=openid")
+          echo "HTTP $HTTP_CODE"
+          jq '{token_type, expires_in, scope, error, error_description, access_token_present:(.access_token!=null), refresh_token_present:(.refresh_token!=null), id_token_present:(.id_token!=null)}' /tmp/cidaas_token.json
+
+          python3 <<'PY2'
+          import json, base64, sys
+          body = json.load(open("/tmp/cidaas_token.json"))
+          at = body.get("access_token")
+          if not at:
+              print("RESULT: FAIL (no access_token)")
+              sys.exit(1)
+          def dec(tok):
+              p = tok.split(".")[1].replace("-", "+").replace("_", "/")
+              p += "=" * (-len(p) % 4)
+              return json.loads(base64.b64decode(p))
+          claims = dec(at)
+          print("=== access_token claims ===")
+          for k in ["sub","client_id","external_iss","external_sub","repository","ref","run_id","actor","workflow","iss"]:
+              if k in claims:
+                  print(f"  {k}={claims[k]!r}")
+          ok = (
+              claims.get("sub") == "ANONYMOUS"
+              and claims.get("client_id") == "d8a6b8eb-ffee-40de-8f93-f71247ce6a9e"
+              and claims.get("external_iss") == "https://token.actions.githubusercontent.com"
+              and bool(claims.get("external_sub"))
+          )
+          print("RESULT:", "PASS" if ok else "FAIL")
+          sys.exit(0 if ok else 1)
+          PY2
+
+  negative-wrong-aud:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Expect refusal when aud is wrong
+        env:
+          DEPLOY_CLIENT_ID: d8a6b8eb-ffee-40de-8f93-f71247ce6a9e
+          CIDAAS_TENANT: https://automation-test.dev.cidaas.eu
+        run: |
+          set -euo pipefail
+          ASSERTION=$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://example.com" | jq -r .value)
+          HTTP_CODE=$(curl -sS -o /tmp/cidaas_token_neg.json -w "%{http_code}" -X POST \
+            "${CIDAAS_TENANT}/token-srv/token" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            -d "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer" \
+            -d "client_id=${DEPLOY_CLIENT_ID}" \
+            -d "assertion=${ASSERTION}" \
+            -d "scope=openid")
+          echo "HTTP $HTTP_CODE"
+          cat /tmp/cidaas_token_neg.json
+          echo
+          python3 <<'PY2'
+          import json, sys
+          body = json.load(open("/tmp/cidaas_token_neg.json"))
+          if body.get("access_token"):
+              print("RESULT: FAIL (token issued with wrong aud)")
+              sys.exit(1)
+          print("error=", body.get("error"), "desc=", body.get("error_description"))
+          print("RESULT: PASS (refused as expected)")
+          PY2
+
